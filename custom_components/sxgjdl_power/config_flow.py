@@ -147,7 +147,11 @@ class SxgjdlOptionsFlow(config_entries.OptionsFlow):
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_OPEN_ID, default=current_open_id): cv.string,
-                    vol.Optional(CONF_WX_SESSION, default=current_wx_session): cv.string,
+                    vol.Optional(
+                        CONF_WX_SESSION,
+                        description={"suggested_value": current_wx_session},
+                        default="",
+                    ): cv.string,
                     vol.Optional(
                         CONF_SCAN_INTERVAL, default=current_interval
                     ): vol.All(vol.Coerce(int), vol.Range(min=10, max=1440)),

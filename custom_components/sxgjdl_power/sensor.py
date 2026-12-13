@@ -19,7 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, CONF_CONS_NO
+from .const import DOMAIN, CONF_CONS_NO, VERSION
 from .coordinator import SxgjdlDataCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -40,6 +40,11 @@ class SxgjdlSensorEntityDescription(SensorEntityDescription):
     extra_attrs_keys: list = field(default_factory=list)
 
 
+ATTR_LABELS = {
+    "balance_source": "余额数据来源",
+    "esti_date": "最近测算时间",
+}
+
 # ------------------------------------------------------------------ #
 #  固定传感器描述（不含月度历史）                                      #
 # ------------------------------------------------------------------ #
@@ -48,6 +53,13 @@ FIXED_SENSOR_DESCRIPTIONS: tuple[SxgjdlSensorEntityDescription, ...] = (
         key="prepay_bal", data_key="prepay_bal", name="预付余额",
         native_unit_of_measurement=UNIT_YUAN,
         state_class=SensorStateClass.TOTAL, icon="mdi:cash",
+        extra_attrs_keys=["balance_source", "esti_date"],
+    ),
+    SxgjdlSensorEntityDescription(
+        key="act_bal", data_key="act_bal", name="测算实时余额",
+        native_unit_of_measurement=UNIT_YUAN,
+        state_class=SensorStateClass.TOTAL, icon="mdi:wallet-outline",
+        extra_attrs_keys=["esti_date"],
     ),
     SxgjdlSensorEntityDescription(
         key="rcv_amt_total", data_key="rcv_amt_total", name="应收电费",
@@ -200,8 +212,8 @@ class SxgjdlSensor(CoordinatorEntity[SxgjdlDataCoordinator], SensorEntity):
         data = self.coordinator.data or {}
         attrs: dict[str, Any] = {}
         for k in self.entity_description.extra_attrs_keys:
-            if k in data:
-                attrs[k] = data[k]
+            if k in data and data[k] not in (None, ""):
+                attrs[ATTR_LABELS.get(k, k)] = data[k]
         attrs.update(_common_attrs(data))
         return attrs
 
@@ -365,7 +377,7 @@ def _device_info(coordinator: SxgjdlDataCoordinator, cons_no: str) -> DeviceInfo
         name=f"SXGJ Power {cons_no}",  # 纯英文避免拼音实体ID
         manufacturer="山西省地方电力（集团）有限公司",
         model=cons_name or f"户号{cons_no}",
-        sw_version="1.0.5",
+        sw_version=VERSION,
         configuration_url="http://ddwxyw.sxgjdl.com",
         suggested_area=elec_addr or "电力",
     )
@@ -381,9 +393,10 @@ def _common_attrs(data: dict) -> dict[str, Any]:
         attrs["供电所"] = data["org_name"]
     if "last_mr_date" in data:
         attrs["上次抄表日期"] = data["last_mr_date"]
-    # 维护期间使用缓存时显示提示
+    # 接口异常使用缓存时显示具体原因
     if data.get("_using_cache"):
-        attrs["⚠️ 数据来源"] = "缓存（服务器维护中）"
+        reason = data.get("_cache_reason", "接口暂不可用")
+        attrs["⚠️ 数据来源"] = f"缓存（{reason}）"
     if "_last_updated" in data:
         attrs["最后成功更新"] = data["_last_updated"]
     return attrs

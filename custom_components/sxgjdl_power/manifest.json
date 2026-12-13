@@ -1,12 +1,12 @@
 {
   "domain": "sxgjdl_power",
   "name": "山西地电用电查询",
-  "documentation": "https://github.com/wuwweizn/sxgjdl_power",
-  "issue_tracker": "https://github.com/wuwweizn/sxgjdl_power/issues",
-  "dependencies": [],
   "codeowners": ["@wuwweizn"],
-  "requirements": [],
-  "version": "2.1.6",
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/wuwweizn/sxgjdl_power",
   "iot_class": "cloud_polling",
-  "config_flow": true
+  "issue_tracker": "https://github.com/wuwweizn/sxgjdl_power/issues",
+  "requirements": [],
+  "version": "2.2.0"
 }

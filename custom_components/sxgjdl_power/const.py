@@ -2,6 +2,7 @@
 
 DOMAIN = "sxgjdl_power"
 DEFAULT_NAME = "山西地电"
+VERSION = "2.2.0"
 
 # 配置键
 CONF_CONS_NO = "cons_no"
@@ -25,6 +26,7 @@ API_DAYS_ONLY     = "/getDaysOnlyData"           # 当日用电（分时）
 
 # 传感器唯一 ID 后缀
 SENSOR_BALANCE            = "balance"            # 预付余额
+SENSOR_ACT_BAL            = "act_bal"            # 测算实时余额（扣除当期测算电费）
 SENSOR_RECEIVABLE         = "receivable_amt"     # 应收电费（待缴）
 SENSOR_MONTH_USAGE        = "month_usage"        # 本月用电量 kWh
 SENSOR_MONTH_AMT          = "month_amt"          # 本月预估电费

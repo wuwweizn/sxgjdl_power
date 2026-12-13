@@ -20,6 +20,16 @@ MONTH_NAMES = {
 }
 
 
+def _to_float(value: Any) -> float | None:
+    """安全转换为浮点数，空值或非法值返回 None"""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class SxgjdlDataCoordinator(DataUpdateCoordinator):
     """统一数据更新协调器，汇总所有接口数据"""
 
@@ -46,35 +56,45 @@ class SxgjdlDataCoordinator(DataUpdateCoordinator):
         current_month = now.strftime("%Y%m")
         today = now.strftime("%Y%m%d")
 
-        result: dict[str, Any] = {}
+        result: dict[str, Any] = {"current_year": current_year}
         any_success = False
+        fees_from_realtime = False
+        errors: list[str] = []
 
-        # 1. 电费信息（余额、应收）
-        try:
-            fees = await self.client.get_fees()
-            if fees.get("flag"):
-                fee_data = fees.get("data", {})
-                result["prepay_bal"] = fee_data.get("prepayBal", 0.0)
-                result["rcv_amt_total"] = fee_data.get("rcvAmtTotal", 0.0)
-                result["amt_total"] = fee_data.get("amtTotal", 0.0)
-                result["org_name"] = fee_data.get("orgName", "")
-                result["cons_name"] = fee_data.get("consName", "")
-                result["elec_addr"] = fee_data.get("elecAddr", "")
-                any_success = True
-            else:
-                _LOGGER.warning(
-                    "获取电费信息返回失败: code=%s, msg=%s",
-                    fees.get("code"),
-                    fees.get("msg"),
-                )
-        except SxgjdlApiError as err:
-            if "401" in str(err):
-                if self.client.wx_session:
-                    _LOGGER.warning("获取电费信息失败（HTTP 401）：WXSESSION 已失效，请在集成配置中更新")
+        # 1. 实时电费信息（余额、应收）—— 仅在配置了有效 WXSESSION 时请求
+        if self.client.wx_session and not self.client.wx_session_expired:
+            try:
+                fees = await self.client.get_fees()
+                if fees.get("flag"):
+                    fee_data = fees.get("data") or {}
+                    prepay_bal = _to_float(fee_data.get("prepayBal"))
+                    rcv_amt = _to_float(fee_data.get("rcvAmtTotal"))
+                    amt_total = _to_float(fee_data.get("amtTotal"))
+                    result["prepay_bal"] = round(prepay_bal, 2) if prepay_bal is not None else 0.0
+                    result["rcv_amt_total"] = round(rcv_amt, 2) if rcv_amt is not None else 0.0
+                    result["amt_total"] = round(amt_total, 2) if amt_total is not None else 0.0
+                    result["org_name"] = fee_data.get("orgName", "")
+                    result["cons_name"] = fee_data.get("consName", "")
+                    result["elec_addr"] = fee_data.get("elecAddr", "")
+                    result["balance_source"] = "实时接口 (WXSESSION)"
+                    fees_from_realtime = True
+                    any_success = True
                 else:
-                    _LOGGER.info("获取电费信息需要配置 WXSESSION（HTTP 401），已跳过余额与应收电费更新")
-            else:
-                _LOGGER.warning("获取电费信息失败: %s", err)
+                    _LOGGER.warning(
+                        "获取实时电费信息返回失败: code=%s, msg=%s，将使用日测算数据兜底",
+                        fees.get("code"),
+                        fees.get("msg"),
+                    )
+            except SxgjdlApiError as err:
+                if err.status == 401 or "401" in str(err):
+                    self.client.wx_session_expired = True
+                    _LOGGER.warning(
+                        "获取实时电费信息失败（HTTP 401）：WXSESSION 已过期，"
+                        "已自动切换为日测算数据计算余额，后续轮询将跳过实时接口"
+                    )
+                else:
+                    errors.append(f"getFees: {err}")
+                    _LOGGER.warning("获取实时电费信息失败: %s", err)
 
         # 2. 年度月度汇总（本年）
         try:
@@ -137,19 +157,30 @@ class SxgjdlDataCoordinator(DataUpdateCoordinator):
                 result["record_list"] = record_list
                 any_success = True
         except SxgjdlApiError as err:
+            errors.append(f"getRecordList: {err}")
             _LOGGER.warning("获取年度用电记录失败: %s", err)
 
-        # 3. 月度每日用电（本月）
+        # 3. 月度每日用电（本月；月初尚未出当月测算数据时回退查上月以获取昨日电量与最新测算余额）
         try:
             days_data = await self.client.get_days_of_month(current_month)
             if days_data.get("flag"):
-                daily_list = days_data.get("data", [])
+                daily_list = days_data.get("data") or []
                 result["daily_list"] = daily_list
 
-                # 昨日数据（服务器通常次日才上传今天的数据）
+                lookup_list = daily_list
+                if not lookup_list:
+                    prev_month = (now.replace(day=1) - timedelta(days=1)).strftime("%Y%m")
+                    try:
+                        prev_days_data = await self.client.get_days_of_month(prev_month)
+                        if prev_days_data.get("flag"):
+                            lookup_list = prev_days_data.get("data") or []
+                    except SxgjdlApiError as err:
+                        _LOGGER.debug("月初回退获取上月每日测算数据失败: %s", err)
+
+                # 昨日数据（服务器通常次日早上才上传前一天的数据）
                 today_entry = None
                 latest_entry = None
-                for entry in daily_list:
+                for entry in lookup_list:
                     if entry.get("ymd") == today:
                         today_entry = entry
                     # 取 ymd 最大的有效条目，不依赖列表顺序
@@ -159,29 +190,47 @@ class SxgjdlDataCoordinator(DataUpdateCoordinator):
 
                 active = today_entry or latest_entry
                 if active:
-                    # key 保持 today_* 不变（避免破坏兼容性），但传感器名称改为"昨日"
+                    # key 保持 today_* 不变（避免破坏兼容性），传感器名称为"昨日"
                     result["today_usage"] = active.get("dayEstiPq") or 0
-                    # today_amt / month_esti_amt 均无法直接获取，在步骤5拿到 unit_price 后用乘法计算
                     result["last_mr_date"] = active.get("lastMrDate", "")
+                    result["esti_date"] = active.get("estiDate", "")
+                    result["cons_name"] = result.get("cons_name") or active.get("consName", "")
+
+                    # 提取测算实时余额（actAmt = 预付余额 - 当期累计测算电费 estiAmt）
+                    act_amt = _to_float(active.get("actAmt"))
+                    esti_amt = _to_float(active.get("estiAmt"))
+                    if act_amt is not None:
+                        result["act_bal"] = round(act_amt, 2)
+                    # 未配置 WXSESSION 或已过期时，利用 actAmt + estiAmt 精确反算账面预付余额
+                    if not fees_from_realtime and act_amt is not None and esti_amt is not None:
+                        result["prepay_bal"] = round(act_amt + esti_amt, 2)
+                        result["balance_source"] = f"日测算反算 ({active.get('ymd', '')})"
 
                 # 本月预估用电量 = 累加当月每日 dayEstiPq（独立于 active，过滤跨月数据）
-                month_total_usage = 0
+                month_total_usage = 0.0
                 for day_entry in daily_list:
                     ymd = day_entry.get("ymd", "")
                     if ymd and len(ymd) >= 6 and ymd[:6] == current_month:
-                        day_pq = day_entry.get("dayEstiPq")
+                        day_pq = _to_float(day_entry.get("dayEstiPq"))
                         if day_pq is not None and day_pq > 0:
                             month_total_usage += day_pq
-                result["month_esti_usage"] = month_total_usage
+                result["month_esti_usage"] = round(month_total_usage, 2)
                 any_success = True
+            else:
+                _LOGGER.warning(
+                    "获取月度每日用电返回失败: code=%s, msg=%s",
+                    days_data.get("code"),
+                    days_data.get("msg"),
+                )
         except SxgjdlApiError as err:
+            errors.append(f"getDaysOfMonth: {err}")
             _LOGGER.warning("获取月度每日用电失败: %s", err)
 
         # 4. 今日分时数据
         try:
             day_only = await self.client.get_days_only_data(today)
             if day_only.get("flag"):
-                d = day_only.get("data", {})
+                d = day_only.get("data") or {}
                 result["today_total_pq"] = d.get("totalPq")
                 result["today_peak_pq"] = d.get("peakPq")
                 result["today_flat_pq"] = d.get("flatPq")
@@ -189,27 +238,52 @@ class SxgjdlDataCoordinator(DataUpdateCoordinator):
                 result["today_day_total_pq"] = d.get("dayTotalPq")
                 any_success = True
         except SxgjdlApiError as err:
+            errors.append(f"getDaysOnly: {err}")
             _LOGGER.warning("获取今日分时用电失败: %s", err)
 
-        # 5. 当年账单明细
+        # 5. 当年账单明细（1月份尚未出当年账单时自动回退查上一年，确保当前电价不丢失）
         try:
             bill = await self.client.get_list_by_year(current_year)
             bill_data = bill.get("data") or []
+            if not bill_data:
+                try:
+                    prev_bill = await self.client.get_list_by_year(current_year - 1)
+                    bill_data = prev_bill.get("data") or []
+                except SxgjdlApiError as err:
+                    _LOGGER.debug("回退获取上年账单明细失败: %s", err)
+
             if bill_data:
                 latest_bill = bill_data[0]
-                pay_details = latest_bill.get("payDetailList", [])
+                pay_details = latest_bill.get("payDetailList") or []
                 if pay_details:
-                    result["unit_price"] = float(pay_details[0].get("kwhPrc", 0))
+                    kwh_prc = _to_float(pay_details[0].get("kwhPrc"))
+                    if kwh_prc is not None:
+                        result["unit_price"] = kwh_prc
                     result["price_name"] = pay_details[0].get("prcName", "")
+                result["org_name"] = result.get("org_name") or latest_bill.get("orgName", "")
+                result["cons_name"] = result.get("cons_name") or latest_bill.get("consName", "")
+                result["elec_addr"] = result.get("elec_addr") or latest_bill.get("elecAddr", "")
                 result["latest_bill_ym"] = latest_bill.get("rcvblYm", "")
                 result["latest_bill_amt"] = latest_bill.get("rcvblAmt", 0.0)
                 result["latest_bill_pq"] = latest_bill.get("tPq", 0)
                 result["bill_list"] = bill_data
+
+                # 未走实时电费接口时，从账单列表中汇总未结清账单（settleFlag != "03"）作为应收电费兜底
+                if not fees_from_realtime and "rcv_amt_total" not in result:
+                    unpaid_amt = sum(
+                        (_to_float(b.get("rcvblAmt")) or 0.0)
+                        + (_to_float(b.get("rcvblPenalty")) or 0.0)
+                        for b in bill_data
+                        if b.get("settleFlag") not in (None, "", "03")
+                    )
+                    result["rcv_amt_total"] = round(unpaid_amt, 2)
+
                 any_success = True
         except SxgjdlApiError as err:
+            errors.append(f"getListByYear: {err}")
             _LOGGER.warning("获取账单明细失败: %s", err)
 
-        # 昨日电费 & 本月预估电费 均无法直接获取，用 用电量 × 当前电价 计算
+        # 昨日电费 & 本月预估电费：优先用 用电量 × 当前电价 计算；首次若未拿到电价则用日测算字段兜底
         unit_price = result.get("unit_price") or self._last_valid_data.get("unit_price", 0)
         if unit_price:
             if result.get("today_usage", 0) > 0:
@@ -220,9 +294,24 @@ class SxgjdlDataCoordinator(DataUpdateCoordinator):
                 )
             if result.get("month_esti_usage", 0) > 0:
                 result["month_esti_amt"] = round(result["month_esti_usage"] * unit_price, 4)
+        else:
+            daily_list_cur = result.get("daily_list") or []
+            if daily_list_cur:
+                last_cur = daily_list_cur[-1]
+                fallback_day_amt = _to_float(last_cur.get("dayEstiAmt"))
+                fallback_month_amt = _to_float(last_cur.get("estiAmt"))
+                if fallback_day_amt is not None:
+                    result["today_amt"] = round(fallback_day_amt, 2)
+                if fallback_month_amt is not None and str(last_cur.get("lastMrDate", ""))[:6] == current_month:
+                    result["month_esti_amt"] = round(fallback_month_amt, 2)
+
         # 无数据时兜底为 0，避免传感器显示"未知"
-        result.setdefault("today_amt", 0)
-        result.setdefault("month_esti_amt", 0)
+        if "today_amt" not in result and "today_amt" not in self._last_valid_data:
+            result["today_amt"] = 0
+        if "month_esti_amt" not in result and "month_esti_amt" not in self._last_valid_data:
+            result["month_esti_amt"] = 0
+        if "rcv_amt_total" not in result and "rcv_amt_total" not in self._last_valid_data:
+            result["rcv_amt_total"] = 0.0
 
         # ------------------------------------------------------------------ #
         # 缓存逻辑：有新数据则更新缓存；全部失败则用缓存，避免传感器变"未知"  #
@@ -236,10 +325,12 @@ class SxgjdlDataCoordinator(DataUpdateCoordinator):
             return dict(self._last_valid_data)
 
         if self._last_valid_data:
-            # 全部接口失败，返回缓存数据，并打上维护标记
-            _LOGGER.warning("所有接口请求失败，使用缓存数据（可能为服务器维护中）")
+            # 全部接口失败，返回缓存数据，并记录最近一次错误原因
+            err_summary = "; ".join(errors) if errors else "接口返回 flag=false，请检查 openId 或服务器状态"
+            _LOGGER.warning("所有接口请求失败，使用缓存数据: %s", err_summary)
             cached = dict(self._last_valid_data)
             cached["_using_cache"] = True
+            cached["_cache_reason"] = err_summary
             return cached
 
         # 首次启动就全部失败，才真正抛出异常
